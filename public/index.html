@@ -90,10 +90,11 @@
         <div class="maker-form">
           <input id="cardName" maxlength="20" placeholder="캐릭터 이름 (최대 20자)">
           <textarea id="cardAbility" maxlength="200" rows="4" placeholder="능력 (최대 200자)&#10;예) 숙제를 보면 3초 안에 잠든다. 잠든 동안 무적."></textarea>
-          <div class="row between"><span id="abilityCount" class="count">0/200</span>
-            <button id="btnMake" class="btn primary">카드 만들기</button></div>
+          <span id="abilityCount" class="count">0/200</span>
         </div>
       </div>
+      <div id="makerGimmicks" class="gm-box"></div>
+      <button id="btnMake" class="btn primary big">카드 만들기</button>
     </div>
 
     <div class="tab hidden" id="tab-deck">
@@ -129,6 +130,7 @@
         <button class="mini" id="btnMyCard">내 카드 보기</button>
         <button class="mini" id="btnOppCard">상대 카드 보기</button>
       </div>
+      <div id="writeGm" class="gm-list"></div>
       <textarea id="argText" maxlength="600" placeholder="내 캐릭터가 상대를 이기는 이유를 적어 보세요. 논리는 개같아도 됩니다."></textarea>
       <div class="row between"><span id="argCount" class="count">0/600</span>
         <button id="btnSubmit" class="btn primary">제출하기</button></div>
@@ -165,7 +167,35 @@
     <div class="modal-box">
       <canvas id="modalCanvas" width="512" height="716"></canvas>
       <div id="modalText"></div>
-      <button class="btn" id="modalClose">닫기</button>
+      <div id="modalGm" class="gm-box hidden"></div>
+      <div class="row gap">
+        <button class="btn" id="modalEdit">⚡ 기믹 수정</button>
+        <button class="btn primary hidden" id="modalSave">저장</button>
+        <button class="btn" id="modalClose">닫기</button>
+      </div>
+    </div>
+  </div>
+  <button id="btnMusic" class="mini music-btn" title="배경음악">🔊</button>
+  <div id="musicPanel" class="panel hidden">
+    <div class="mp-title">🎵 배경음악</div>
+    <div class="row gap mp-levels">
+      <button class="mini" data-lv="2">🔊 보통</button><button class="mini" data-lv="1">🔈 작게</button><button class="mini" data-lv="0">🔇 끔</button>
+    </div>
+    <p id="musicNow" class="hint"></p>
+    <div id="musicHost" class="mp-sec">
+      <b>방 BGM (모두에게 재생)</b>
+      <div class="row gap">
+        <label class="mini file-btn">📤 mp3 올리기<input type="file" id="roomMp3" accept="audio/mpeg,.mp3" hidden></label>
+        <button class="mini" id="roomMp3Clear">기본 음악으로</button>
+      </div>
+    </div>
+    <p id="musicHostNote" class="hint"></p>
+    <div class="mp-sec">
+      <b>내 폰에서만 틀기</b>
+      <div class="row gap">
+        <label class="mini file-btn">📱 mp3 고르기<input type="file" id="myMp3" accept="audio/mpeg,.mp3,audio/*" hidden></label>
+        <button class="mini" id="myMp3Clear">해제</button>
+      </div>
     </div>
   </div>
   <div id="toast"></div>

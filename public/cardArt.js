@@ -102,6 +102,19 @@ export async function renderCardCanvas(canvas, card) {
   ctx.restore();
   rr(ctx, 30, 30, 452, 392, 18); ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(255,226,150,.9)'; ctx.stroke();
 
+  // 진화형 리본 / 기믹 배지
+  const badge = (x, text, bg) => {
+    ctx.font = `900 20px ${FONT}`;
+    const w = ctx.measureText(text).width + 26;
+    rr(ctx, x === 'L' ? 40 : 472 - w, 40, w, 36, 18);
+    ctx.fillStyle = bg; ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(255,255,255,.7)'; ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(text, (x === 'L' ? 40 : 472 - w) + w / 2, 59);
+  };
+  if (card.evolveOnly) badge('L', '🧬 진화형', 'rgba(124,58,237,.92)');
+  if (card.gimmicks?.length) badge('R', `⚡ 기믹 ${card.gimmicks.length}`, 'rgba(234,88,12,.92)');
+
   // 이름판
   const ng = ctx.createLinearGradient(40, 0, 472, 0);
   ng.addColorStop(0, '#ffcf5a'); ng.addColorStop(0.5, '#fff1b0'); ng.addColorStop(1, '#ff9f43');

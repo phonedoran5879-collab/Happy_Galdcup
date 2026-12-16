@@ -183,3 +183,34 @@ select option { background: #1c1035; }
 
 .device-box { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted);
   background: rgba(255,214,107,.08); border: 1px dashed var(--line); border-radius: 12px; padding: 8px 10px; }
+
+.music-btn { position: fixed; left: 12px; top: calc(62px + env(safe-area-inset-top, 0px)); z-index: 5; font-size: 16px; padding: 6px 10px; }
+
+/* 기믹 */
+.gm-box { background: rgba(255,140,60,.07); border: 1px solid rgba(255,140,60,.3); border-radius: 14px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.gm-title { font-weight: 800; color: #ffb36b; }
+.gm-title small { color: var(--muted); font-weight: 500; }
+.gm-rows { display: flex; flex-direction: column; gap: 8px; }
+.gm-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; padding: 8px; border-radius: 10px; background: rgba(0,0,0,.25); }
+.gm-row select { padding: 8px 10px; font-size: 13px; }
+.gm-row .w { grid-column: 1 / 3; }
+.gm-row .gm-del { grid-column: 3; grid-row: 1; }
+.gm-row .c, .gm-row .e, .gm-row .t { grid-column: 1 / 4; }
+.gm-box .check { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+.gm-box .check input { width: 18px; height: 18px; accent-color: #a78bfa; }
+.gm-tip { margin: 0; font-size: 12px; }
+.gm-list { font-size: 12px; color: #ffcf9f; margin: 4px 0; line-height: 1.5; }
+.gm-list:empty { display: none; }
+.deck .tile .tag { position: absolute; left: 4px; top: 4px; font-size: 10px; font-weight: 900; background: rgba(124,58,237,.9); padding: 2px 6px; border-radius: 99px; }
+.deck .tile .tag.g { left: auto; right: 32px; background: rgba(234,88,12,.9); }
+#banner .events { margin: 8px 0 0; padding: 0; list-style: none; font-size: 14px; font-weight: 700; color: #ffe3b0; text-align: left; }
+#banner .events li { padding: 3px 0; }
+.modal-box .row .btn { flex: 1; padding: 10px; }
+
+/* 음악 패널 */
+#musicPanel { position: fixed; left: 12px; top: calc(100px + env(safe-area-inset-top, 0px)); z-index: 6; width: min(300px, calc(100vw - 24px)); padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.mp-title { font-weight: 900; }
+.mp-levels .mini.on { background: var(--gold); color: #2a1200; }
+.mp-sec { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.file-btn { display: inline-flex; align-items: center; cursor: pointer; }
+#musicNow { margin: 0; color: #ffe3b0; }

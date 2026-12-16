@@ -1,6 +1,8 @@
 import { Stage } from './scene.js';
 import { renderCardCanvas, fontsReady } from './cardArt.js';
 import * as store from './store.js';
+import { Music } from './music.js';
+import { gimmickEditor, describeAll } from './gimmicks.js';
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -10,6 +12,66 @@ const show = (sel, on) => $(sel).classList.toggle('hidden', !on);
 fontsReady();
 const stage = new Stage($('#three'));
 stage.sign.visible = false;   // 첫 화면에서는 HTML 로고만
+
+/* 배경음악: 첫 터치 때 켜짐 (브라우저 자동재생 정책) */
+const music = new Music();
+const MUSIC_ICON = ['🔇', '🔈', '🔊'];
+$('#btnMusic').textContent = MUSIC_ICON[music.level];
+addEventListener('pointerdown', () => music.unlock(), { capture: true });
+addEventListener('keydown', () => music.unlock(), { capture: true });
+$('#btnMusic').onclick = () => { music.unlock(); $('#musicPanel').classList.toggle('hidden'); renderMusicPanel(); };
+$$('.mp-levels [data-lv]').forEach(b => b.onclick = () => {
+  music.unlock();
+  const lv = music.setLevel(+b.dataset.lv);
+  $('#btnMusic').textContent = MUSIC_ICON[lv];
+  renderMusicPanel();
+});
+let token = null, localMusic = null;   // localMusic = {url, name} 내 폰에서만
+function applyMusic() { music.setExternal(localMusic?.url || S?.music?.url || null); }
+function renderMusicPanel() {
+  $$('.mp-levels [data-lv]').forEach(b => b.classList.toggle('on', +b.dataset.lv === music.level));
+  const now = localMusic ? `📱 내 음악: ${localMusic.name}` : S?.music ? `🎵 방 BGM: ${S.music.name}` : '🎹 기본 BGM (장면마다 바뀌는 곡)';
+  $('#musicNow').textContent = '지금: ' + now;
+  const isHost = S && S.hostId === me;
+  show('#musicHost', !!isHost);
+  $('#musicHostNote').textContent = !S ? '방에 들어가면 방장이 모두에게 mp3를 틀 수 있어요'
+    : isHost ? '' : '방 BGM은 방장만 바꿀 수 있어요';
+  show('#roomMp3Clear', !!S?.music);
+  show('#myMp3Clear', !!localMusic);
+}
+$('#roomMp3').onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f || !S) return;
+  if (f.size > 15 * 1024 * 1024) return toast('파일이 너무 커요 (최대 15MB)');
+  toast('mp3 올리는 중…');
+  try {
+    const res = await fetch(`/api/music/${S.code}`, { method: 'POST', body: f,
+      headers: { 'x-token': token, 'x-name': encodeURIComponent(f.name), 'content-type': 'application/octet-stream' } });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) return toast(j.msg || '올리지 못했어요');
+    toast('방 BGM으로 설정했어요!');
+  } catch { toast('올리지 못했어요. 다시 시도해 주세요'); }
+};
+$('#roomMp3Clear').onclick = async () => {
+  if (!S) return;
+  await fetch(`/api/music/${S.code}`, { method: 'DELETE', headers: { 'x-token': token } }).catch(() => {});
+};
+$('#myMp3').onchange = e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  if (localMusic) URL.revokeObjectURL(localMusic.url);
+  localMusic = { url: URL.createObjectURL(f), name: f.name.replace(/\.[^.]+$/, '') };
+  music.unlock(); applyMusic(); renderMusicPanel();
+  toast('내 폰에서만 이 음악이 나와요');
+};
+$('#myMp3Clear').onclick = () => {
+  if (localMusic) URL.revokeObjectURL(localMusic.url);
+  localMusic = null; applyMusic(); renderMusicPanel();
+};
+const MUSIC_MODE = { lobby: 'lobby', match_intro: 'battle', reveal: 'battle', writing: 'battle', voting: 'vote',
+  round_result: 'battle', match_result: 'battle', final: 'final' };
 const socket = io({ transports: ['websocket', 'polling'] });
 
 let me = null;          // 내 소켓 id
@@ -59,8 +121,8 @@ $('#btnJoin').onclick = () => {
 $('#code').addEventListener('keydown', e => { if (e.key === 'Enter') $('#btnJoin').click(); });
 
 let needDeviceSync = false;
-socket.on('joined', ({ code, you }) => {
-  me = you;
+socket.on('joined', ({ code, you, token: tk }) => {
+  me = you; token = tk;
   needDeviceSync = true;
   history.replaceState(null, '', '?room=' + code);
 });
@@ -69,6 +131,8 @@ socket.on('state', st => {
   if (!S || S.deadline !== st.deadline || S.phase !== st.phase) phaseTotal = Math.max(1, st.deadline - st.now);
   P = S; S = st;
   render();
+  applyMusic();
+  if (!$('#musicPanel').classList.contains('hidden')) renderMusicPanel();
   if (S.phase === 'lobby') {
     if (needDeviceSync) { needDeviceSync = false; syncFromDevice(); }
     cacheRoomCards(S.roomCards);
@@ -95,7 +159,7 @@ async function syncFromDevice() {
       try {
         const image = await store.blobToDataURL(rec.blob);
         const ok = await new Promise(r => socket.timeout(30000).emit('restoreCard',
-          { uid, name: rec.name, ability: rec.ability, author: rec.author, mine: !!rec.mine, image }, (err, out) => r(!err && out?.ok)));
+          { uid, name: rec.name, ability: rec.ability, author: rec.author, mine: !!rec.mine, image, gimmicks: rec.gimmicks || [], evolveOnly: !!rec.evolveOnly }, (err, out) => r(!err && out?.ok)));
         if (ok) restored++;
       } catch {}
     }
@@ -105,15 +169,22 @@ async function syncFromDevice() {
 }
 
 // 덱에 있는 카드는 사진까지 이 기기에 저장해 둠 (남이 만든 카드 포함)
+const gmSig = c => JSON.stringify([(c.gimmicks || []).map(g => [g.when, g.effect, g.cond, g.target]), !!c.evolveOnly]);
+const knownSig = new Map();
 function cacheRoomCards(cards) {
   for (const c of cards) {
-    if (knownUids.has(c.uid)) continue;
+    const sig = gmSig(c);
+    if (knownUids.has(c.uid) && knownSig.get(c.uid) === sig) continue;
+    const first = !knownUids.has(c.uid);
     knownUids.add(c.uid);
+    knownSig.set(c.uid, sig);
     cacheQueue = cacheQueue.then(async () => {
-      if (await store.hasCard(c.uid)) return;
+      const gm = { gimmicks: (c.gimmicks || []).map(({ when, effect, cond, target }) => ({ when, effect, cond, target })), evolveOnly: !!c.evolveOnly };
+      const old = await store.getCard(c.uid);
       try {
+        if (old) { if (!first || gmSig(old) !== sig) await store.saveCard({ ...old, ...gm }); return; }   // 기믹만 갱신
         const blob = await (await fetch(c.img)).blob();
-        await store.saveCard({ uid: c.uid, name: c.name, ability: c.ability, author: c.author, mine: c.authorId === me, blob });
+        await store.saveCard({ uid: c.uid, name: c.name, ability: c.ability, author: c.author, mine: c.authorId === me, blob, ...gm });
         updateDeviceInfo();
       } catch {}
     });
@@ -179,12 +250,13 @@ function renderLobby() {
     : isHost ? `덱 카드 약 ${deckSize}장 · 준비 완료!` : '방장이 시작하기를 기다리는 중…';
 
   $('#dCount').textContent = S.roomCards.length || '';
-  const key = S.roomCards.map(c => c.id).join(',') + '|' + S.hostId;
+  const key = S.roomCards.map(c => c.id + gmSig(c)).join(',') + '|' + S.hostId;
   if (key !== deckKey) {
     deckKey = key;
     $('#deckGrid').innerHTML = S.roomCards.length ? S.roomCards.slice().reverse().map(c => `
       <div class="tile" data-id="${c.id}">
         <img src="${esc(c.img)}" alt="" loading="lazy">
+        ${c.evolveOnly ? '<span class="tag">🧬진화형</span>' : ''}${c.gimmicks?.length ? `<span class="tag g">⚡${c.gimmicks.length}</span>` : ''}
         <div class="nm">${esc(c.name)}</div><div class="au">by ${esc(c.author)}</div>
         ${(isHost || c.authorId === me) ? `<button class="del" data-del="${c.id}" title="덱에서 빼기">×</button>` : ''}
       </div>`).join('') : '<p class="hint">아직 카드가 없어요.</p>';
@@ -222,6 +294,8 @@ $('#photo').onchange = async e => {
   } catch { toast('사진을 읽지 못했어요. 다른 사진을 골라 주세요'); }
   e.target.value = '';
 };
+const deckChoices = () => (S?.roomCards || []).map(c => ({ uid: c.uid, name: c.name + (c.evolveOnly ? ' (진화형)' : '') }));
+let makerGm = gimmickEditor($('#makerGimmicks'), deckChoices, [], false, toast);
 let previewTimer = null;
 function updatePreview() {
   clearTimeout(previewTimer);
@@ -229,9 +303,12 @@ function updatePreview() {
     name: $('#cardName').value.trim() || '캐릭터 이름',
     ability: $('#cardAbility').value.trim() || '능력을 적어 주세요',
     image: pendingImgEl,
+    ...makerGm.get(),
   }), 60);
 }
 $('#cardName').oninput = updatePreview;
+$('#makerGimmicks').addEventListener('change', updatePreview);
+$('#makerGimmicks').addEventListener('click', e => { if (e.target.closest('button')) setTimeout(updatePreview, 0); });
 $('#cardAbility').oninput = () => { $('#abilityCount').textContent = `${$('#cardAbility').value.length}/200`; updatePreview(); };
 $('#btnMake').onclick = () => {
   const name = $('#cardName').value.trim(), ability = $('#cardAbility').value.trim();
@@ -241,12 +318,15 @@ $('#btnMake').onclick = () => {
   btn.disabled = true; btn.textContent = '만드는 중…';
   const uid = store.newUid();
   const image = pendingImage;
-  socket.timeout(20000).emit('createCard', { name, ability, image, uid }, async (to, res) => {
+  const gm = makerGm.get();
+  socket.timeout(20000).emit('createCard', { name, ability, image, uid, ...gm }, async (to, res) => {
     btn.disabled = false; btn.textContent = '카드 만들기';
     if (to) return toast('응답이 없어요. 다시 시도해 주세요');
     if (!res?.ok) return;
     knownUids.add(uid);
-    await store.saveCard({ uid, name, ability, author: res.card.author, mine: true, blob: await store.dataURLToBlob(image) });
+    knownSig.set(uid, gmSig(res.card));
+    await store.saveCard({ uid, name, ability, author: res.card.author, mine: true, blob: await store.dataURLToBlob(image), ...gm });
+    makerGm.reset();
     updateDeviceInfo();
     toast(`"${name}" 카드 완성!`);
     pendingImage = null; pendingImgEl = null;
@@ -276,12 +356,27 @@ $('#chatForm').onsubmit = e => {
 };
 
 /* 카드 확대 */
+let modalCard = null, modalGm = null;
 function openCard(card) {
   if (!card) return;
+  modalCard = card;
   renderCardCanvas($('#modalCanvas'), card);
-  $('#modalText').innerHTML = `<b>${esc(card.name)}</b>\n${esc(card.ability)}\n<small style="color:var(--muted)">만든 사람: ${esc(card.author || '?')}</small>`;
+  const gl = describeAll(card).map(t => `<div class="gm-list">${esc(t)}</div>`).join('');
+  $('#modalText').innerHTML = `<b>${esc(card.name)}</b>\n${esc(card.ability)}\n${gl}<small style="color:var(--muted)">만든 사람: ${esc(card.author || '?')}</small>`;
+  const canEdit = S?.phase === 'lobby' && !card.hidden && (S.hostId === me || card.authorId === me) && S.roomCards.some(c => c.id === card.id);
+  show('#modalEdit', canEdit); show('#modalSave', false); show('#modalGm', false);
   show('#modal', true);
 }
+$('#modalEdit').onclick = () => {
+  const others = () => deckChoices().filter(c => c.uid !== modalCard.uid);
+  modalGm = gimmickEditor($('#modalGm'), others, modalCard.gimmicks || [], modalCard.evolveOnly, toast);
+  show('#modalGm', true); show('#modalEdit', false); show('#modalSave', true);
+};
+$('#modalSave').onclick = () => {
+  socket.emit('editCard', { id: modalCard.id, ...modalGm.get() });
+  toast('기믹을 저장했어요');
+  show('#modal', false);
+};
 $('#modalClose').onclick = () => show('#modal', false);
 $('#modal').onclick = e => { if (e.target.id === 'modal') show('#modal', false); };
 stage.onCardTap = openCard;
@@ -335,7 +430,7 @@ function renderGame() {
       break;
     case 'reveal':
       setBanner('reveal' + key, `<h2>라운드 ${m.roundNo} · 카드 공개!</h2>
-        <p><span class="cA">${esc(r.cardA.name)}</span> vs <span class="cB">${esc(r.cardB.name)}</span></p>`);
+        <p><span class="cA">${esc(r.cardA.name)}</span> vs <span class="cB">${esc(r.cardB.name)}</span></p>${eventList(r.events)}`);
       break;
     case 'writing': {
       const done = side && (r['submitted' + side] || submittedLocal);
@@ -344,6 +439,10 @@ function renderGame() {
         $('#myDot').style.background = side === 'A' ? 'var(--blue)' : 'var(--red)';
         $('#myCardName').textContent = mine.name;
         $('#oppCardName').textContent = opp.name;
+        const gl = [...describeAll(mine).map(t => '내 카드 ' + t), ...describeAll(opp).map(t => '상대 카드 ' + t)];
+        if (opp.hidden) gl.push('🙈 상대 카드의 능력이 숨겨져 있어요');
+        if (r.events?.length) gl.push(...r.events.map(e => '📢 ' + e.text));
+        $('#writeGm').innerHTML = gl.map(esc).join('<br>');
         $('#btnMyCard').onclick = () => openCard(mine);
         $('#btnOppCard').onclick = () => openCard(opp);
         show('#writePanel', true);
@@ -366,14 +465,15 @@ function renderGame() {
       });
       if (S.phase === 'voting') {
         $('#voteTitle').textContent = evaluator ? '🗳️ 더 설득력 있는(?) 논리에 투표하세요' : '🗳️ 평가자들이 투표하는 중… 두근두근';
-        $('#voteStatus').textContent = `${r.voteCount}/${r.voterTotal}명 투표함${evaluator && myVote ? ' · 마감 전엔 바꿀 수 있어요' : ''}`;
+        $('#voteStatus').textContent = `${r.voteCount}/${r.voterTotal}명 투표함${evaluator && myVote ? ' · 마감 전엔 바꿀 수 있어요' : ''}`
+          + (r.events?.length ? ' · 이번 라운드 기믹: ' + r.events.map(e => e.text).join(' / ') : '');
         show('#votePanel', true);
       } else {
         const res = r.result;
         const wn = res.winner === 'A' ? nA : res.winner === 'B' ? nB : null;
         setBanner('rr' + key, `<h2>${wn ? `<span class="c${res.winner}">${esc(wn)}</span> 승리!` : '무승부!'}</h2>
           <div class="vsline"><span class="cA">${res.votesA}</span> : <span class="cB">${res.votesB}</span></div>
-          <p>경기 스코어 ${m.winsA} : ${m.winsB}</p>`);
+          <p>경기 스코어 ${m.winsA} : ${m.winsB}${(res.votesA !== res.rawA || res.votesB !== res.rawB) ? ` · 실제 투표 ${res.rawA}:${res.rawB} (기믹 보정)` : ''}</p>${eventList(res.events)}`);
         $('#voteTitle').textContent = '이번 라운드의 논리';
         $('#voteStatus').textContent = '';
         show('#votePanel', true);
@@ -405,6 +505,11 @@ function renderGame() {
   for (const [sel, on] of Object.entries(vis)) $(sel).classList.toggle('hidden', !on);
   applyBanner(banner?.[0] || '', banner?.[1] || null);
   renderBoard();
+}
+
+function eventList(evs) {
+  if (!evs?.length) return '';
+  return `<ul class="events">${evs.map(e => `<li class="c${e.side}">${esc(e.text)}</li>`).join('')}</ul>`;
 }
 
 function fillArgs(m, r, nA, nB) {
@@ -479,8 +584,24 @@ function syncStage() {
     S.players.forEach(p => { if (p.id !== m.a && p.id !== m.b) stage.setStatus(p.id, '🤔'); });
   }
 
+  music.setMode(MUSIC_MODE[phase] || 'lobby');
+
   // 단계가 바뀌는 순간의 연출
   const entered = ph => phase === ph && P?.phase !== ph;
+  if (entered('reveal')) {
+    setTimeout(() => music.swoosh(), 500);
+    (r.events || []).forEach((ev, i) => setTimeout(() => {
+      const x = ev.side === 'A' ? -2.6 : 2.6;
+      stage.celebrateAt(x, 4.1, 0.2, ev.type === 'evolve' ? 120 : 50);
+      if (ev.type === 'evolve') music.fanfare(false);
+    }, 2400 + i * 500));
+  }
+  if (entered('round_result')) {
+    const d = 400 + r.result.ballots.length * 220 + 900;
+    setTimeout(() => (r.result.winner ? music.fanfare(false) : music.boo()), d);
+  }
+  if (entered('match_result')) { if (m.winner) music.fanfare(false); else music.boo(); }
+  if (entered('final')) setTimeout(() => music.fanfare(true), 600);
   if (entered('round_result')) {
     stage.playVotes(r.result.ballots, m);
     const delay = 400 + r.result.ballots.length * 220 + 900;
@@ -517,12 +638,13 @@ addEventListener('resize', syncSheet);
 (function loop() {
   requestAnimationFrame(loop);
   const num = $('#timerNum'), bar = $('#timerBar');
-  if (!S || !S.deadline) { bar.style.visibility = 'hidden'; num.textContent = ''; return; }
+  if (!S || !S.deadline) { bar.style.visibility = 'hidden'; num.textContent = ''; music.setIntensity(0); return; }
   bar.style.visibility = 'visible';
   const left = Math.max(0, S.deadline - (Date.now() + clockOffset));
   bar.firstElementChild.style.transform = `scaleX(${Math.min(1, left / phaseTotal)})`;
   num.textContent = Math.ceil(left / 1000);
   num.classList.toggle('urgent', left < 10000 && S.phase === 'writing');
+  music.setIntensity((S.phase === 'writing' || S.phase === 'voting') && left < 10000 ? 1 : 0);   // 마감 10초 전엔 비트가 빨라짐
 })();
 
 updatePreview();

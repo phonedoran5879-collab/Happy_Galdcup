@@ -29,6 +29,9 @@ export const newUid = () =>
 export async function allCards() {
   try { return await tx('readonly', s => s.getAll()); } catch { return []; }
 }
+export async function getCard(uid) {
+  try { return (await tx('readonly', s => s.get(uid))) || null; } catch { return null; }
+}
 export async function hasCard(uid) {
   try { return !!(await tx('readonly', s => s.get(uid))); } catch { return false; }
 }
