@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b0716">
+<title>행복한 서버 갈드컵</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
+<link rel="stylesheet" href="/style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<canvas id="three"></canvas>
+
+<div id="ui">
+  <!-- 첫 화면 -->
+  <section id="home" class="screen">
+    <div class="logo">
+      <span class="sub">행복한 서버</span>
+      <h1>갈드컵</h1>
+      <p class="tag">말도 안 되는 논리로 상대 카드를 꺾어라</p>
+    </div>
+    <div class="panel">
+      <input id="nick" maxlength="12" placeholder="닉네임" autocomplete="off">
+      <button id="btnCreate" class="btn primary">방 만들기</button>
+      <div class="row">
+        <input id="code" maxlength="5" placeholder="방 코드" autocomplete="off">
+        <button id="btnJoin" class="btn">참가</button>
+      </div>
+    </div>
+    <details class="rules panel">
+      <summary>게임 방법</summary>
+      <ol>
+        <li>대기실에서 사진을 올리고 캐릭터 <b>이름과 능력</b>을 적어 카드를 만들어요.</li>
+        <li>매 경기마다 <b>발표자 2명</b>이 뽑히고, 나머지는 모두 <b>평가자</b>가 돼요.</li>
+        <li>발표자 머리 위에 무작위 카드가 한 장씩 공개돼요.</li>
+        <li>제한 시간 안에 <b>"내 카드가 상대 카드를 이기는 이유"</b>를 아무 논리로나 적어 제출해요. 상대 글은 볼 수 없어요.</li>
+        <li>평가자들이 더 그럴듯한(?) 논리에 투표해요.</li>
+        <li>한 경기는 최대 3라운드, <b>먼저 2번 이기면</b> 경기 승리!</li>
+        <li>모든 경기가 끝나면 <b>누적 득표가 가장 많은 사람</b>이 최종 우승이에요.</li>
+      </ol>
+    </details>
+  </section>
+
+  <!-- 대기실 -->
+  <section id="lobby" class="screen hidden">
+    <header class="lobby-head">
+      <div class="code-box">방 코드 <b id="roomCode">-----</b> <button id="btnCopy" class="mini">초대 링크 복사</button></div>
+      <button id="btnLeave" class="mini ghost">나가기</button>
+    </header>
+    <nav class="tabs">
+      <button data-tab="players" class="on">플레이어 <span id="pCount"></span></button>
+      <button data-tab="maker">카드 만들기</button>
+      <button data-tab="deck">카드 덱 <span id="dCount"></span></button>
+      <button data-tab="chat">채팅</button>
+    </nav>
+
+    <div class="tab" id="tab-players">
+      <ul id="playerList" class="plist"></ul>
+      <div id="settings" class="panel">
+        <h3>방 설정 <small id="settingsNote"></small></h3>
+        <label>논리 작성 시간
+          <select id="setWrite"><option value="45">45초</option><option value="60">60초</option><option value="90">90초</option><option value="120">2분</option><option value="180">3분</option></select>
+        </label>
+        <label>투표 시간
+          <select id="setVote"><option value="15">15초</option><option value="20">20초</option><option value="30">30초</option><option value="45">45초</option><option value="60">60초</option></select>
+        </label>
+        <label>대결 바퀴 수
+          <select id="setCycles"><option value="1">1바퀴 (모두 1번 이상 발표)</option><option value="2">2바퀴</option><option value="3">3바퀴</option></select>
+        </label>
+        <label class="check"><input type="checkbox" id="setLib"> 서버에 저장된 카드도 덱에 넣기 (<span id="libCount">0</span>장)</label>
+        <label class="check"><input type="checkbox" id="setAll3"> 2승해도 3라운드 끝까지 진행 (누적 득표용)</label>
+      </div>
+      <button id="btnStart" class="btn primary big">게임 시작</button>
+      <p id="startHint" class="hint"></p>
+    </div>
+
+    <div class="tab hidden" id="tab-maker">
+      <div class="maker">
+        <label class="photo">
+          <input type="file" id="photo" accept="image/*" hidden>
+          <canvas id="previewCanvas" width="512" height="716"></canvas>
+          <span class="photo-hint">탭해서 사진 고르기</span>
+        </label>
+        <div class="maker-form">
+          <input id="cardName" maxlength="20" placeholder="캐릭터 이름 (최대 20자)">
+          <textarea id="cardAbility" maxlength="200" rows="4" placeholder="능력 (최대 200자)&#10;예) 숙제를 보면 3초 안에 잠든다. 잠든 동안 무적."></textarea>
+          <div class="row between"><span id="abilityCount" class="count">0/200</span>
+            <button id="btnMake" class="btn primary">카드 만들기</button></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tab hidden" id="tab-deck">
+      <p class="hint">이 방에서 만든 카드예요. 탭하면 크게 보여요.</p>
+      <div id="deckGrid" class="deck"></div>
+    </div>
+
+    <div class="tab hidden" id="tab-chat">
+      <div id="chatLog" class="chatlog"></div>
+      <form id="chatForm" class="row"><input id="chatInput" maxlength="120" placeholder="메시지" autocomplete="off"><button class="btn">보내기</button></form>
+    </div>
+  </section>
+
+  <!-- 게임 화면 -->
+  <section id="hud" class="hidden">
+    <div id="topbar">
+      <div class="tb-row"><b id="phaseLabel"></b><span id="matchLabel"></span><span id="timerNum"></span></div>
+      <div id="timerBar"><i></i></div>
+    </div>
+    <button id="btnBoard" class="mini floating">🏅 순위</button>
+    <div id="board" class="panel hidden"></div>
+    <div id="banner" class="hidden"></div>
+
+    <div id="writePanel" class="sheet hidden">
+      <div class="sheet-head">
+        <span><i class="dot" id="myDot"></i> 내 카드 <b id="myCardName"></b></span>
+        <span class="vs-txt">VS</span>
+        <span>상대 <b id="oppCardName"></b></span>
+      </div>
+      <div class="row gap">
+        <button class="mini" id="btnMyCard">내 카드 보기</button>
+        <button class="mini" id="btnOppCard">상대 카드 보기</button>
+      </div>
+      <textarea id="argText" maxlength="600" placeholder="내 캐릭터가 상대를 이기는 이유를 적어 보세요. 논리는 개같아도 됩니다."></textarea>
+      <div class="row between"><span id="argCount" class="count">0/600</span>
+        <button id="btnSubmit" class="btn primary">제출하기</button></div>
+    </div>
+
+    <div id="votePanel" class="sheet hidden">
+      <p id="voteTitle" class="sheet-title"></p>
+      <div class="args">
+        <div class="arg A">
+          <div class="arg-head"><b id="argAName"></b><span id="argACard" class="cardtag"></span></div>
+          <div class="txt" id="argAText"></div>
+          <button class="btn vote" data-side="A">이 논리에 한 표</button>
+        </div>
+        <div class="arg B">
+          <div class="arg-head"><b id="argBName"></b><span id="argBCard" class="cardtag"></span></div>
+          <div class="txt" id="argBText"></div>
+          <button class="btn vote" data-side="B">이 논리에 한 표</button>
+        </div>
+      </div>
+      <p id="voteStatus" class="hint"></p>
+    </div>
+
+    <div id="waitPanel" class="sheet small hidden"></div>
+
+    <div id="finalPanel" class="sheet hidden">
+      <h2>🏆 최종 결과</h2>
+      <ol id="ranking" class="ranking"></ol>
+      <button id="btnLobby" class="btn primary">대기실로 돌아가기</button>
+      <p id="finalHint" class="hint"></p>
+    </div>
+  </section>
+
+  <div id="modal" class="hidden">
+    <div class="modal-box">
+      <canvas id="modalCanvas" width="512" height="716"></canvas>
+      <div id="modalText"></div>
+      <button class="btn" id="modalClose">닫기</button>
+    </div>
+  </div>
+  <div id="toast"></div>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script type="module" src="/main.js"></script>
+</body>
+</html>
