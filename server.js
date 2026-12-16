@@ -1,0 +1,465 @@
+'use strict';
+/*
+ * 행복한 서버 갈드컵 - 게임 서버
+ * Express(정적 파일·카드 이미지) + Socket.IO(방·게임 진행)
+ */
+const express = require('express');
+const http = require('http');
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const { Server } = require('socket.io');
+
+const PORT = process.env.PORT || 3000;
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const IMG_DIR = path.join(DATA_DIR, 'img');
+const CARDS_FILE = path.join(DATA_DIR, 'cards.json');
+
+const MAX_PLAYERS = 8;
+const MIN_PLAYERS = 3;          // 발표자 2 + 평가자 1 이상
+const MAX_LIBRARY = 500;        // 서버에 보관하는 카드 최대 수
+const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
+const NAME_MAX = 20;
+const ABILITY_MAX = 200;
+const ARG_MAX = 600;
+const WRITE_TIMES = [45, 60, 90, 120, 180];
+const VOTE_TIMES = [15, 20, 30, 45, 60];
+const COLORS = ['#ff5d73', '#4dabff', '#ffd43b', '#51cf66', '#cc5de8', '#ff922b', '#22d3ee', '#f783ac'];
+const SPEED = +process.env.TIME_SCALE || 1;   // 테스트용 (기본 1)
+const T = { intro: 4000 / SPEED, reveal: 3500 / SPEED, roundResult: 6500 / SPEED, matchResult: 6000 / SPEED };
+
+fs.mkdirSync(IMG_DIR, { recursive: true });
+
+/* ---------------- 카드 라이브러리 (서버 저장) ---------------- */
+let library = [];
+try { library = JSON.parse(fs.readFileSync(CARDS_FILE, 'utf8')); } catch { library = []; }
+library = library.filter(c => c && c.id && fs.existsSync(path.join(IMG_DIR, path.basename(c.img || ''))));
+const cardMap = new Map(library.map(c => [c.id, c]));
+let saveTimer = null;
+function saveLibrary() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => fs.writeFile(CARDS_FILE, JSON.stringify(library), () => {}), 400);
+}
+function addToLibrary(card) {
+  library.push(card);
+  cardMap.set(card.id, card);
+  while (library.length > MAX_LIBRARY) {
+    const old = library.shift();
+    cardMap.delete(old.id);
+    fs.unlink(path.join(IMG_DIR, path.basename(old.img)), () => {});
+  }
+  saveLibrary();
+}
+const publicCard = c => c && { id: c.id, name: c.name, ability: c.ability, img: c.img, author: c.author, authorId: c.authorId };
+
+/* ---------------- HTTP ---------------- */
+const app = express();
+app.use(express.static(path.join(__dirname, 'public')));
+app.use('/img', express.static(IMG_DIR, { maxAge: '7d' }));
+app.get('/health', (_req, res) => res.send('ok'));
+app.get('/api/library', (_req, res) => res.json(library.map(publicCard)));
+
+const server = http.createServer(app);
+const io = new Server(server, { maxHttpBufferSize: 4e6 });
+
+/* ---------------- 유틸 ---------------- */
+function cleanText(s, max, multi = false) {
+  let t = String(s ?? '');
+  t = multi
+    ? t.replace(/\r/g, '').replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '').replace(/\n{3,}/g, '\n\n')
+    : t.replace(/[\u0000-\u001f\u007f]/g, ' ');
+  return t.trim().slice(0, max);
+}
+function makeCode() {
+  const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let c;
+  do { c = Array.from({ length: 5 }, () => A[crypto.randomInt(A.length)]).join(''); } while (rooms.has(c));
+  return c;
+}
+function shuffle(a) {
+  for (let i = a.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+}
+function imageOk(type, buf) {
+  if (type === 'jpeg') return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  if (type === 'png') return buf.slice(0, 4).toString('hex') === '89504e47';
+  if (type === 'webp') return buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP';
+  return false;
+}
+
+/* ---------------- 방 ---------------- */
+const rooms = new Map();
+
+function newRoom(hostId) {
+  const room = {
+    code: makeCode(), hostId,
+    players: new Map(), order: [],
+    settings: { writeTime: 90, voteTime: 30, cycles: 1, useLibrary: true, playAll3: false },
+    phase: 'lobby',
+    roomCards: [], deck: [], used: new Set(),
+    schedule: [], matchIdx: -1, match: null, round: null,
+    timer: null, deadline: 0, final: null, chat: [],
+  };
+  rooms.set(room.code, room);
+  return room;
+}
+
+function evaluators(room) {
+  const m = room.match;
+  return room.order.filter(id => room.players.has(id) && (!m || (id !== m.a && id !== m.b)));
+}
+function sideOf(room, id) {
+  const m = room.match;
+  if (!m) return null;
+  return id === m.a ? 'A' : id === m.b ? 'B' : null;
+}
+
+function view(room) {
+  const m = room.match, r = room.round;
+  const showTexts = ['voting', 'round_result', 'match_result'].includes(room.phase);
+  return {
+    code: room.code, hostId: room.hostId, phase: room.phase, settings: room.settings,
+    deadline: room.deadline, now: Date.now(),
+    players: room.order.map(id => room.players.get(id)).filter(Boolean).map(p => ({
+      id: p.id, name: p.name, color: p.color, votes: p.votes, matchWins: p.matchWins, roundWins: p.roundWins,
+    })),
+    roomCards: room.roomCards.map(id => publicCard(cardMap.get(id))).filter(Boolean),
+    libraryCount: library.length,
+    matchNo: room.matchIdx + 1, matchTotal: room.schedule.length,
+    match: m && {
+      a: m.a, b: m.b, nameA: m.nameA, nameB: m.nameB, winsA: m.winsA, winsB: m.winsB,
+      votesA: m.votesA, votesB: m.votesB, roundNo: m.roundNo, history: m.history,
+      winner: m.winner || null, forfeit: !!m.forfeit,
+    },
+    round: r && {
+      cardA: publicCard(r.cardA), cardB: publicCard(r.cardB),
+      submittedA: r.submittedA, submittedB: r.submittedB,
+      textA: showTexts ? r.textA : null, textB: showTexts ? r.textB : null,
+      voteCount: r.votes.size, voterTotal: evaluators(room).length,
+      result: r.result,
+    },
+    final: room.final,
+  };
+}
+function broadcast(room) { io.to(room.code).emit('state', view(room)); }
+function sysChat(room, text) {
+  const msg = { sys: true, text, t: Date.now() };
+  room.chat.push(msg); if (room.chat.length > 60) room.chat.shift();
+  io.to(room.code).emit('chat', msg);
+}
+
+function setPhase(room, phase, ms, next) {
+  clearTimeout(room.timer);
+  room.timer = null;
+  room.phase = phase;
+  room.deadline = ms ? Date.now() + ms : 0;
+  if (ms && next) room.timer = setTimeout(() => { if (rooms.has(room.code)) next(room); }, ms);
+  broadcast(room);
+}
+
+/* ---------------- 게임 흐름 ---------------- */
+function buildDeck(room) {
+  const ids = new Set(room.roomCards.filter(id => cardMap.has(id)));
+  if (room.settings.useLibrary) library.forEach(c => ids.add(c.id));
+  return shuffle([...ids]);
+}
+
+function buildSchedule(room) {
+  const sched = [];
+  for (let c = 0; c < room.settings.cycles; c++) {
+    const s = shuffle(room.order.slice());
+    for (let i = 0; i + 1 < s.length; i += 2) sched.push([s[i], s[i + 1]]);
+    if (s.length % 2 === 1) {             // 홀수면 남은 한 명은 무작위 상대와 한 번 더
+      const last = s[s.length - 1];
+      const others = s.slice(0, -1);
+      sched.push([last, others[crypto.randomInt(others.length)]]);
+    }
+  }
+  return sched;
+}
+
+function startGame(room) {
+  room.deck = buildDeck(room);
+  if (room.deck.length < 2) return false;
+  for (const p of room.players.values()) { p.votes = 0; p.matchWins = 0; p.roundWins = 0; }
+  room.used.clear();
+  room.schedule = buildSchedule(room);
+  room.matchIdx = -1;
+  room.final = null;
+  sysChat(room, `게임 시작! 총 ${room.schedule.length}경기`);
+  nextMatch(room);
+  return true;
+}
+
+function nextMatch(room) {
+  room.matchIdx++;
+  while (room.matchIdx < room.schedule.length) {
+    const [a, b] = room.schedule[room.matchIdx];
+    if (room.players.has(a) && room.players.has(b)) break;
+    room.matchIdx++;
+  }
+  if (room.matchIdx >= room.schedule.length || room.players.size < MIN_PLAYERS) return finish(room);
+  const [a, b] = room.schedule[room.matchIdx];
+  room.match = {
+    a, b, nameA: room.players.get(a).name, nameB: room.players.get(b).name,
+    winsA: 0, winsB: 0, votesA: 0, votesB: 0, roundNo: 0, history: [],
+  };
+  room.round = null;
+  setPhase(room, 'match_intro', T.intro, nextRound);
+}
+
+function drawCard(room, excludeId) {
+  let pool = room.deck.filter(id => !room.used.has(id) && id !== excludeId && cardMap.has(id));
+  if (pool.length === 0) {
+    room.used.clear();
+    pool = room.deck.filter(id => id !== excludeId && cardMap.has(id));
+  }
+  const id = pool[crypto.randomInt(pool.length)];
+  room.used.add(id);
+  return cardMap.get(id);
+}
+
+function nextRound(room) {
+  const m = room.match;
+  m.roundNo++;
+  const cardA = drawCard(room);
+  const cardB = drawCard(room, cardA.id);
+  room.round = {
+    cardA, cardB, textA: '', textB: '', draftA: '', draftB: '',
+    submittedA: false, submittedB: false, votes: new Map(), result: null,
+  };
+  setPhase(room, 'reveal', T.reveal, startWriting);
+}
+
+function startWriting(room) {
+  setPhase(room, 'writing', room.settings.writeTime * 1000, startVoting);
+}
+
+function startVoting(room) {
+  const r = room.round;
+  for (const s of ['A', 'B']) {
+    if (!r['submitted' + s]) r['text' + s] = r['draft' + s];
+    if (!r['text' + s]) r['text' + s] = '(제한 시간 안에 아무 말도 못 했다…)';
+  }
+  if (evaluators(room).length === 0) return endRound(room);
+  setPhase(room, 'voting', room.settings.voteTime * 1000, endRound);
+}
+
+function endRound(room) {
+  const r = room.round, m = room.match;
+  let va = 0, vb = 0;
+  const ballots = [];
+  for (const [voter, side] of r.votes) {
+    if (!room.players.has(voter)) continue;
+    ballots.push({ voter, side });
+    if (side === 'A') va++; else vb++;
+  }
+  const winner = va > vb ? 'A' : vb > va ? 'B' : null;
+  const pA = room.players.get(m.a), pB = room.players.get(m.b);
+  m.votesA += va; m.votesB += vb;
+  if (pA) pA.votes += va;
+  if (pB) pB.votes += vb;
+  if (winner === 'A') { m.winsA++; if (pA) pA.roundWins++; }
+  if (winner === 'B') { m.winsB++; if (pB) pB.roundWins++; }
+  r.result = { votesA: va, votesB: vb, winner, ballots };
+  m.history.push({ round: m.roundNo, cardA: r.cardA.name, cardB: r.cardB.name, votesA: va, votesB: vb, winner });
+  const done = m.roundNo >= 3 || (!room.settings.playAll3 && (m.winsA >= 2 || m.winsB >= 2));
+  setPhase(room, 'round_result', T.roundResult, done ? endMatch : nextRound);
+}
+
+function endMatch(room) {
+  const m = room.match;
+  let w = null;
+  if (m.winsA !== m.winsB) w = m.winsA > m.winsB ? 'A' : 'B';
+  else if (m.votesA !== m.votesB) w = m.votesA > m.votesB ? 'A' : 'B';   // 승수 같으면 득표로
+  m.winner = w;
+  const wid = w === 'A' ? m.a : w === 'B' ? m.b : null;
+  if (wid && room.players.has(wid)) room.players.get(wid).matchWins++;
+  setPhase(room, 'match_result', T.matchResult, nextMatch);
+}
+
+function finish(room) {
+  room.match = null;
+  room.round = null;
+  const ranking = [...room.players.values()]
+    .sort((x, y) => y.votes - x.votes || y.matchWins - x.matchWins || y.roundWins - x.roundWins)
+    .map(p => ({ id: p.id, name: p.name, color: p.color, votes: p.votes, matchWins: p.matchWins, roundWins: p.roundWins }));
+  room.final = { ranking };
+  setPhase(room, 'final', 0);
+}
+
+function removePlayer(room, id) {
+  const p = room.players.get(id);
+  room.players.delete(id);
+  room.order = room.order.filter(x => x !== id);
+  if (room.players.size === 0) { clearTimeout(room.timer); rooms.delete(room.code); return; }
+  if (room.hostId === id) room.hostId = room.order[0];
+  if (p) sysChat(room, `${p.name} 님이 나갔어요`);
+
+  if (room.phase === 'lobby' || room.phase === 'final') return broadcast(room);
+  if (room.players.size < MIN_PLAYERS) { sysChat(room, '인원이 부족해서 게임을 마칩니다'); return finish(room); }
+
+  const m = room.match;
+  if (m && (id === m.a || id === m.b) && room.phase !== 'match_result') {
+    m.forfeit = true;
+    m.winner = id === m.a ? 'B' : 'A';
+    const other = id === m.a ? m.b : m.a;
+    if (room.players.has(other)) room.players.get(other).matchWins++;
+    return setPhase(room, 'match_result', 4000, nextMatch);
+  }
+  if (room.phase === 'voting' && room.round) {
+    room.round.votes.delete(id);
+    const ev = evaluators(room);
+    if (ev.length > 0 && ev.every(e => room.round.votes.has(e))) return endRound(room);
+  }
+  broadcast(room);
+}
+
+/* ---------------- 소켓 ---------------- */
+io.on('connection', socket => {
+  let room = null;
+  let lastCard = 0, lastChat = 0;
+  const err = msg => socket.emit('err', msg);
+  const isHost = () => room && room.hostId === socket.id;
+
+  function join(name) {
+    const usedColors = new Set([...room.players.values()].map(p => p.color));
+    const color = COLORS.find(c => !usedColors.has(c)) || COLORS[0];
+    room.players.set(socket.id, { id: socket.id, name, color, votes: 0, matchWins: 0, roundWins: 0 });
+    room.order.push(socket.id);
+    socket.join(room.code);
+    socket.emit('joined', { code: room.code, you: socket.id });
+    socket.emit('chatHistory', room.chat);
+    sysChat(room, `${name} 님이 들어왔어요`);
+    broadcast(room);
+  }
+
+  socket.on('createRoom', ({ name } = {}) => {
+    if (room) return;
+    name = cleanText(name, 12);
+    if (!name) return err('닉네임을 입력해 주세요');
+    room = newRoom(socket.id);
+    join(name);
+  });
+
+  socket.on('joinRoom', ({ code, name } = {}) => {
+    if (room) return;
+    name = cleanText(name, 12);
+    if (!name) return err('닉네임을 입력해 주세요');
+    const r = rooms.get(String(code || '').toUpperCase().trim());
+    if (!r) return err('방을 찾을 수 없어요');
+    if (r.players.size >= MAX_PLAYERS) return err('방이 가득 찼어요 (최대 8명)');
+    if (r.phase !== 'lobby') return err('이미 게임이 진행 중이에요');
+    const names = new Set([...r.players.values()].map(p => p.name));
+    let n = name, k = 2;
+    while (names.has(n)) n = `${name}${k++}`;
+    room = r;
+    join(n);
+  });
+
+  socket.on('createCard', ({ name, ability, image } = {}, ack) => {
+    const done = typeof ack === 'function' ? ack : () => {};
+    const fail = msg => { err(msg); done({ ok: false, msg }); };
+    if (!room) return fail('방에 먼저 들어가 주세요');
+    if (room.phase !== 'lobby') return fail('카드는 대기실에서만 만들 수 있어요');
+    if (Date.now() - lastCard < 2500) return fail('조금만 천천히 만들어 주세요');
+    const n = cleanText(name, NAME_MAX);
+    const ab = cleanText(ability, ABILITY_MAX, true);
+    if (!n || !ab) return fail('캐릭터 이름과 능력을 모두 적어 주세요');
+    const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(String(image || ''));
+    if (!m) return fail('사진을 올려 주세요');
+    const buf = Buffer.from(m[2], 'base64');
+    if (buf.length > MAX_IMAGE_BYTES) return fail('사진 용량이 너무 커요');
+    if (!imageOk(m[1], buf)) return fail('지원하지 않는 사진 형식이에요');
+    lastCard = Date.now();
+    const id = crypto.randomBytes(8).toString('hex');
+    const file = `${id}.${m[1] === 'jpeg' ? 'jpg' : m[1]}`;
+    const r = room;
+    const author = r.players.get(socket.id)?.name || '익명';
+    fs.writeFile(path.join(IMG_DIR, file), buf, e => {
+      if (e) return fail('카드를 저장하지 못했어요');
+      const card = { id, name: n, ability: ab, img: `/img/${file}`, author, authorId: socket.id, createdAt: Date.now() };
+      addToLibrary(card);
+      if (rooms.has(r.code)) { r.roomCards.push(id); broadcast(r); }
+      done({ ok: true, card: publicCard(card) });
+    });
+  });
+
+  socket.on('removeCard', ({ id } = {}) => {
+    if (!room || room.phase !== 'lobby') return;
+    const c = cardMap.get(id);
+    if (!c) return;
+    if (!isHost() && c.authorId !== socket.id) return err('내 카드나 방장만 뺄 수 있어요');
+    room.roomCards = room.roomCards.filter(x => x !== id);
+    broadcast(room);
+  });
+
+  socket.on('settings', (s = {}) => {
+    if (!isHost() || room.phase !== 'lobby') return;
+    const st = room.settings;
+    if (WRITE_TIMES.includes(+s.writeTime)) st.writeTime = +s.writeTime;
+    if (VOTE_TIMES.includes(+s.voteTime)) st.voteTime = +s.voteTime;
+    if ([1, 2, 3].includes(+s.cycles)) st.cycles = +s.cycles;
+    if (typeof s.useLibrary === 'boolean') st.useLibrary = s.useLibrary;
+    if (typeof s.playAll3 === 'boolean') st.playAll3 = s.playAll3;
+    broadcast(room);
+  });
+
+  socket.on('start', () => {
+    if (!isHost() || room.phase !== 'lobby') return;
+    if (room.players.size < MIN_PLAYERS) return err(`최소 ${MIN_PLAYERS}명이 있어야 시작할 수 있어요`);
+    if (!startGame(room)) return err('카드가 최소 2장 있어야 해요');
+  });
+
+  socket.on('draft', ({ text } = {}) => {
+    if (!room || room.phase !== 'writing') return;
+    const s = sideOf(room, socket.id);
+    if (!s || room.round['submitted' + s]) return;
+    room.round['draft' + s] = cleanText(text, ARG_MAX, true);
+  });
+
+  socket.on('submit', ({ text } = {}) => {
+    if (!room || room.phase !== 'writing') return;
+    const s = sideOf(room, socket.id);
+    const r = room.round;
+    if (!s || r['submitted' + s]) return;
+    r['text' + s] = cleanText(text, ARG_MAX, true);
+    r['submitted' + s] = true;
+    if (r.submittedA && r.submittedB) startVoting(room);
+    else broadcast(room);
+  });
+
+  socket.on('vote', ({ side } = {}) => {
+    if (!room || room.phase !== 'voting') return;
+    if (sideOf(room, socket.id)) return;               // 발표자는 투표 불가
+    if (side !== 'A' && side !== 'B') return;
+    room.round.votes.set(socket.id, side);              // 마감 전엔 바꿀 수 있음
+    const ev = evaluators(room);
+    if (ev.every(e => room.round.votes.has(e))) endRound(room);
+    else broadcast(room);
+  });
+
+  socket.on('chat', ({ text } = {}) => {
+    if (!room || Date.now() - lastChat < 600) return;
+    const t = cleanText(text, 120);
+    if (!t) return;
+    lastChat = Date.now();
+    const p = room.players.get(socket.id);
+    const msg = { name: p.name, color: p.color, text: t, t: Date.now() };
+    room.chat.push(msg); if (room.chat.length > 60) room.chat.shift();
+    io.to(room.code).emit('chat', msg);
+  });
+
+  socket.on('backToLobby', () => {
+    if (!isHost() || room.phase !== 'final') return;
+    room.match = null; room.round = null; room.schedule = []; room.matchIdx = -1;
+    setPhase(room, 'lobby', 0);
+  });
+
+  socket.on('disconnect', () => {
+    if (room) removePlayer(room, socket.id);
+    room = null;
+  });
+});
+
+server.listen(PORT, () => console.log(`행복한 서버 갈드컵 서버 실행 중: http://localhost:${PORT}`));
