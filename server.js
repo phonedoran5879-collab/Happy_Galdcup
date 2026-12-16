@@ -35,6 +35,8 @@ let library = [];
 try { library = JSON.parse(fs.readFileSync(CARDS_FILE, 'utf8')); } catch { library = []; }
 library = library.filter(c => c && c.id && fs.existsSync(path.join(IMG_DIR, path.basename(c.img || ''))));
 const cardMap = new Map(library.map(c => [c.id, c]));
+const uidMap = new Map(library.filter(c => c.uid).map(c => [c.uid, c]));   // 기기에 저장된 카드와 짝을 맞추는 고유 번호
+const UID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 let saveTimer = null;
 function saveLibrary() {
   clearTimeout(saveTimer);
@@ -43,14 +45,16 @@ function saveLibrary() {
 function addToLibrary(card) {
   library.push(card);
   cardMap.set(card.id, card);
+  if (card.uid) uidMap.set(card.uid, card);
   while (library.length > MAX_LIBRARY) {
     const old = library.shift();
     cardMap.delete(old.id);
+    if (old.uid) uidMap.delete(old.uid);
     fs.unlink(path.join(IMG_DIR, path.basename(old.img)), () => {});
   }
   saveLibrary();
 }
-const publicCard = c => c && { id: c.id, name: c.name, ability: c.ability, img: c.img, author: c.author, authorId: c.authorId };
+const publicCard = c => c && { id: c.id, name: c.name, ability: c.ability, img: c.img, author: c.author, authorId: c.authorId, uid: c.uid || c.id };
 
 /* ---------------- HTTP ---------------- */
 const app = express();
@@ -319,6 +323,7 @@ function removePlayer(room, id) {
 io.on('connection', socket => {
   let room = null;
   let lastCard = 0, lastChat = 0;
+  let restoreAllowed = new Set();   // 이 접속에서 다시 올려도 되는 카드 uid
   const err = msg => socket.emit('err', msg);
   const isHost = () => room && room.hostId === socket.id;
 
@@ -357,32 +362,76 @@ io.on('connection', socket => {
     join(n);
   });
 
-  socket.on('createCard', ({ name, ability, image } = {}, ack) => {
-    const done = typeof ack === 'function' ? ack : () => {};
-    const fail = msg => { err(msg); done({ ok: false, msg }); };
+  // 카드 저장 공통 처리 (새로 만들기 / 기기 보관함에서 복원)
+  function saveCard({ name, ability, image, uid, author }, done, fail, restoring) {
     if (!room) return fail('방에 먼저 들어가 주세요');
     if (room.phase !== 'lobby') return fail('카드는 대기실에서만 만들 수 있어요');
-    if (Date.now() - lastCard < 2500) return fail('조금만 천천히 만들어 주세요');
     const n = cleanText(name, NAME_MAX);
     const ab = cleanText(ability, ABILITY_MAX, true);
     if (!n || !ab) return fail('캐릭터 이름과 능력을 모두 적어 주세요');
+    uid = UID_RE.test(String(uid || '')) ? String(uid) : crypto.randomBytes(12).toString('hex');
+    const r = room;
+    const existing = uidMap.get(uid);
+    if (existing) {                     // 이미 서버에 있으면 덱에만 넣음
+      if (!r.roomCards.includes(existing.id)) { r.roomCards.push(existing.id); broadcast(r); }
+      return done({ ok: true, card: publicCard(existing) });
+    }
     const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(String(image || ''));
     if (!m) return fail('사진을 올려 주세요');
     const buf = Buffer.from(m[2], 'base64');
     if (buf.length > MAX_IMAGE_BYTES) return fail('사진 용량이 너무 커요');
     if (!imageOk(m[1], buf)) return fail('지원하지 않는 사진 형식이에요');
-    lastCard = Date.now();
     const id = crypto.randomBytes(8).toString('hex');
     const file = `${id}.${m[1] === 'jpeg' ? 'jpg' : m[1]}`;
-    const r = room;
-    const author = r.players.get(socket.id)?.name || '익명';
+    const by = restoring ? (cleanText(author, 12) || '익명') : (r.players.get(socket.id)?.name || '익명');
     fs.writeFile(path.join(IMG_DIR, file), buf, e => {
       if (e) return fail('카드를 저장하지 못했어요');
-      const card = { id, name: n, ability: ab, img: `/img/${file}`, author, authorId: socket.id, createdAt: Date.now() };
+      if (uidMap.has(uid)) {             // 동시에 같은 카드가 올라온 경우
+        fs.unlink(path.join(IMG_DIR, file), () => {});
+        const c = uidMap.get(uid);
+        if (rooms.has(r.code) && !r.roomCards.includes(c.id)) { r.roomCards.push(c.id); broadcast(r); }
+        return done({ ok: true, card: publicCard(c) });
+      }
+      const card = { id, uid, name: n, ability: ab, img: `/img/${file}`, author: by, authorId: socket.id, createdAt: Date.now() };
       addToLibrary(card);
       if (rooms.has(r.code)) { r.roomCards.push(id); broadcast(r); }
       done({ ok: true, card: publicCard(card) });
     });
+  }
+
+  socket.on('createCard', (data = {}, ack) => {
+    const done = typeof ack === 'function' ? ack : () => {};
+    const fail = msg => { err(msg); done({ ok: false, msg }); };
+    if (Date.now() - lastCard < 2500) return fail('조금만 천천히 만들어 주세요');
+    lastCard = Date.now();
+    saveCard(data, done, fail, false);
+  });
+
+  // 기기 보관함 카드 목록을 받아서: 서버에 있는 건 바로 덱에 넣고, 없는 것만 다시 보내 달라고 답함
+  socket.on('offerCards', ({ cards } = {}, ack) => {
+    const done = typeof ack === 'function' ? ack : () => {};
+    if (!room || room.phase !== 'lobby' || !Array.isArray(cards)) return done({ missing: [] });
+    const missing = [];
+    let added = 0;
+    for (const c of cards.slice(0, 300)) {
+      const uid = String(c?.uid || '');
+      if (!UID_RE.test(uid)) continue;
+      const ex = uidMap.get(uid);
+      if (ex) {
+        if (c.mine) ex.authorId = socket.id;          // 재접속해도 내 카드는 내가 뺄 수 있게
+        if (!room.roomCards.includes(ex.id)) { room.roomCards.push(ex.id); added++; }
+      } else { missing.push(uid); restoreAllowed.add(uid); }
+    }
+    if (added) broadcast(room);
+    done({ missing, added });
+  });
+
+  socket.on('restoreCard', (data = {}, ack) => {
+    const done = typeof ack === 'function' ? ack : () => {};
+    const fail = msg => done({ ok: false, msg });
+    if (!restoreAllowed.has(String(data.uid))) return fail('복원할 수 없는 카드예요');
+    restoreAllowed.delete(String(data.uid));
+    saveCard(data, c => { if (c.ok && data.mine) { const x = uidMap.get(data.uid); if (x) x.authorId = socket.id; } done(c); }, fail, true);
   });
 
   socket.on('removeCard', ({ id } = {}) => {
@@ -391,6 +440,7 @@ io.on('connection', socket => {
     if (!c) return;
     if (!isHost() && c.authorId !== socket.id) return err('내 카드나 방장만 뺄 수 있어요');
     room.roomCards = room.roomCards.filter(x => x !== id);
+    io.to(room.code).emit('cardRemoved', { uid: c.uid || c.id });   // 모두의 기기 보관함에서도 지움
     broadcast(room);
   });
 

@@ -1,5 +1,6 @@
 import { Stage } from './scene.js';
 import { renderCardCanvas, fontsReady } from './cardArt.js';
+import * as store from './store.js';
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -57,8 +58,10 @@ $('#btnJoin').onclick = () => {
 };
 $('#code').addEventListener('keydown', e => { if (e.key === 'Enter') $('#btnJoin').click(); });
 
+let needDeviceSync = false;
 socket.on('joined', ({ code, you }) => {
   me = you;
+  needDeviceSync = true;
   history.replaceState(null, '', '?room=' + code);
 });
 socket.on('state', st => {
@@ -66,7 +69,70 @@ socket.on('state', st => {
   if (!S || S.deadline !== st.deadline || S.phase !== st.phase) phaseTotal = Math.max(1, st.deadline - st.now);
   P = S; S = st;
   render();
+  if (S.phase === 'lobby') {
+    if (needDeviceSync) { needDeviceSync = false; syncFromDevice(); }
+    cacheRoomCards(S.roomCards);
+  }
 });
+
+/* ---------------- 기기 보관함 ---------------- */
+const knownUids = new Set();
+let cacheQueue = Promise.resolve();
+
+// 방에 들어오면 이 기기에 저장된 카드를 전부 덱에 다시 올림
+async function syncFromDevice() {
+  const all = await store.allCards();
+  all.forEach(c => knownUids.add(c.uid));
+  updateDeviceInfo(all.length);
+  if (!all.length) return;
+  socket.timeout(20000).emit('offerCards', { cards: all.map(c => ({ uid: c.uid, mine: !!c.mine })) }, async (e, res) => {
+    if (e || !res) return;
+    let restored = 0;
+    if (res.missing.length) toast(`저장된 카드 ${res.missing.length}장을 서버에 다시 올리는 중…`);
+    for (const uid of res.missing) {
+      const rec = all.find(c => c.uid === uid);
+      if (!rec?.blob) continue;
+      try {
+        const image = await store.blobToDataURL(rec.blob);
+        const ok = await new Promise(r => socket.timeout(30000).emit('restoreCard',
+          { uid, name: rec.name, ability: rec.ability, author: rec.author, mine: !!rec.mine, image }, (err, out) => r(!err && out?.ok)));
+        if (ok) restored++;
+      } catch {}
+    }
+    const n = (res.added || 0) + restored;
+    if (n) toast(`기기에 저장된 카드 ${n}장을 덱에 불러왔어요`);
+  });
+}
+
+// 덱에 있는 카드는 사진까지 이 기기에 저장해 둠 (남이 만든 카드 포함)
+function cacheRoomCards(cards) {
+  for (const c of cards) {
+    if (knownUids.has(c.uid)) continue;
+    knownUids.add(c.uid);
+    cacheQueue = cacheQueue.then(async () => {
+      if (await store.hasCard(c.uid)) return;
+      try {
+        const blob = await (await fetch(c.img)).blob();
+        await store.saveCard({ uid: c.uid, name: c.name, ability: c.ability, author: c.author, mine: c.authorId === me, blob });
+        updateDeviceInfo();
+      } catch {}
+    });
+  }
+}
+
+async function updateDeviceInfo(n) {
+  if (n == null) n = (await store.allCards()).length;
+  $('#deviceInfo').textContent = `📱 이 기기에 카드 ${n}장 보관 중 · 다시 접속해도 자동으로 덱에 들어가요`;
+}
+
+socket.on('cardRemoved', ({ uid }) => { store.deleteCard(uid).then(() => updateDeviceInfo()); });
+
+$('#btnClearDevice').onclick = async () => {
+  if (!confirm('이 기기에 저장된 카드를 모두 지울까요?\n(지금 방 덱에 있는 카드는 그대로 남아요)')) return;
+  await store.clearCards();
+  updateDeviceInfo(0);
+  toast('기기 보관함을 비웠어요');
+};
 
 /* ---------------- 대기실 ---------------- */
 $$('.tabs button').forEach(b => b.onclick = () => {
@@ -126,7 +192,7 @@ function renderLobby() {
 }
 $('#deckGrid').addEventListener('click', e => {
   const del = e.target.closest('[data-del]');
-  if (del) { e.stopPropagation(); if (confirm('이 카드를 방 덱에서 뺄까요?')) socket.emit('removeCard', { id: del.dataset.del }); return; }
+  if (del) { e.stopPropagation(); if (confirm('이 카드를 방 덱에서 뺄까요?\n(덱에서 빼면 모두의 기기 보관함에서도 지워져요)')) socket.emit('removeCard', { id: del.dataset.del }); return; }
   const tile = e.target.closest('.tile');
   if (tile) openCard(S.roomCards.find(c => c.id === tile.dataset.id));
 });
@@ -173,10 +239,15 @@ $('#btnMake').onclick = () => {
   if (!name || !ability) return toast('이름과 능력을 모두 적어 주세요');
   const btn = $('#btnMake');
   btn.disabled = true; btn.textContent = '만드는 중…';
-  socket.timeout(20000).emit('createCard', { name, ability, image: pendingImage }, (to, res) => {
+  const uid = store.newUid();
+  const image = pendingImage;
+  socket.timeout(20000).emit('createCard', { name, ability, image, uid }, async (to, res) => {
     btn.disabled = false; btn.textContent = '카드 만들기';
     if (to) return toast('응답이 없어요. 다시 시도해 주세요');
     if (!res?.ok) return;
+    knownUids.add(uid);
+    await store.saveCard({ uid, name, ability, author: res.card.author, mine: true, blob: await store.dataURLToBlob(image) });
+    updateDeviceInfo();
     toast(`"${name}" 카드 완성!`);
     pendingImage = null; pendingImgEl = null;
     $('#cardName').value = ''; $('#cardAbility').value = ''; $('#abilityCount').textContent = '0/200';
